@@ -7,6 +7,9 @@ Observation: the result of the action
 Thought: I now know the final answer
 Final Answer: the final answer to the original input question
 
+Only write `Final Answer:` after you have received a real `Observation:` from executed code.
+Do not invent observations or claim a tool/edit succeeded before the interpreter returns output.
+
 For example:
 
 Query: Please find the file and function definition for the `separability_matrix` function in the astropy codebase.
@@ -79,6 +82,9 @@ Observation: the result of the action
 Thought: I now know the final answer
 Final Answer: the final answer to the original input question
 
+Only write `Final Answer:` after you have received a real `Observation:` from executed code.
+Do not invent command output or claim success before the interpreter returns output.
+
 For example:
 
 Query: Reproduce the bug by running the provided code snippet and verify that the exception message is indeed misleading. Please run the following code and report the output:        
@@ -140,8 +146,8 @@ open_file_gen = OpenFileToolForGenerator(repo_dir, language=language)"""
 
 def react_prompt_message(content):
    request = content.split("Subgoal:")[-1]
-   return ReAct_prompt.format(input=request)
+   return ReAct_prompt.replace("{input}", request)
 
 def react_exec_prompt_message(content):
     request = content.split("Subgoal:")[-1]
-    return Exec_ReAct_prompt.format(input=request)
+    return Exec_ReAct_prompt.replace("{input}", request)

@@ -6,6 +6,7 @@ Always think step-by-step carefully before decision. You should aware about the 
 2. Always open the file before editing to see latest code!. 
 3. If you have to edit the code, ensure the code is correct with syntax, dependency, consistent with the file and the codebase.
 4. Return final answer if your code is succesfully applied. You first can open a file to get the context and use editor to apply the patch. You have to generate code that is correct with syntax, ensure the dependency, consistent with the file and the codebase.
+4a. Wait for the Observation from the interpreter before you say a patch was applied successfully. Do not invent edit results.
 5. If you have the exact name of the file and symbol to edit, you can use the code search to find the definition of the symbol. If there's no definition, you can use open open_file tool.
 6. Pay attention to original indentation! Something like this "patch": "    def something(self, s):\n    # Check if something is something\n        return something if the original code is indented with 4 spaces or  "def something(self, s):\n    # Check if something is something\n        return something if the original block is not indented.
 7. The patch should be a block of code that be replaced into the code.
@@ -61,4 +62,5 @@ Always think step-by-step carefully before decision. You should aware about the 
    print(result)
    ```
    
-Always reply with Thought and Action with python code."""
+Always reply with Thought and Action with python code.
+Only write Final Answer after you receive a real Observation from executed code."""

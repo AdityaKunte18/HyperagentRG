@@ -2,6 +2,7 @@ from pathlib import Path
 from git import Repo
 import subprocess
 import os
+import shutil
 from urllib.parse import urlparse
 import socketserver
 from typing import Dict, List, Optional, TextIO
@@ -43,20 +44,83 @@ def find_free_port():
     return free_port
 
 def check_local_or_remote(path: str):
+    expanded_path = os.path.abspath(os.path.expanduser(path))
+
     # Check if link is a valid folder path
-    if os.path.isdir(path):
-        return (True, path)
+    if os.path.isdir(expanded_path):
+        return (True, expanded_path)
+
     # Check if link is a valid URL
     try:
         result = urlparse(path)
         if all([result.scheme, result.netloc, result.path]) and 'github.com' in result.netloc:
             return (False, result.path[1:])
-    except:
-        raise ValueError("Please provide a valid folder path or GitHub URL.")
+    except Exception as exc:
+        raise ValueError("Please provide a valid folder path or GitHub URL.") from exc
+
+    raise ValueError(
+        f"Path `{path}` is neither an existing local directory nor a supported GitHub URL."
+    )
     
 def get_env_path():
     python_path = subprocess.check_output("which python", shell=True).strip().decode("utf-8")
     return python_path
+
+def _reset_repo_checkout(repo_dir: Path, commit: str):
+    subprocess.run(
+        ["git", "reset", "--hard", commit],
+        cwd=repo_dir,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Do not use `-x` here: benchmark/test containers can leave ignored cache
+    # files behind with ownership that the host user cannot delete.
+    subprocess.run(
+        ["git", "clean", "-fdq"],
+        cwd=repo_dir,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+def _build_github_clone_url(repo: str, token: Optional[str]):
+    if token:
+        return f"https://{token}@github.com/{repo}.git"
+    return f"https://github.com/{repo}.git"
+
+def _is_expected_git_worktree(repo_dir: Path) -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return False
+
+    try:
+        return Path(result.stdout.strip()).resolve() == repo_dir.resolve()
+    except Exception:
+        return False
+
+def _commit_exists(repo_dir: Path, commit: str) -> bool:
+    result = subprocess.run(
+        ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+        cwd=repo_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+def _fetch_commit(repo_dir: Path, commit: str):
+    subprocess.run(
+        ["git", "fetch", "--depth", "1", "origin", commit],
+        cwd=repo_dir,
+        check=True,
+    )
 
 def clone_repo(repo, commit, root_dir, token, logger):
     """
@@ -73,18 +137,23 @@ def clone_repo(repo, commit, root_dir, token, logger):
     """
     repo_dir = Path(root_dir, f"repo__{repo.replace('/', '__')}__commit__{commit}")
     
+    if repo_dir.exists() and not _is_expected_git_worktree(repo_dir):
+        logger.warning(
+            "Removing invalid cached repository directory %s before recloning.",
+            repo_dir,
+        )
+        shutil.rmtree(repo_dir)
+
     if not repo_dir.exists():
-        repo_url = f"https://{token}@github.com/{repo}.git"
+        repo_url = _build_github_clone_url(repo, token)
         # logger.info(f"Cloning {repo} {os.getpid()}")
         Repo.clone_from(repo_url, repo_dir)
-        cmd = f"cd {repo_dir} && git reset --hard {commit} && git clean -fdxq"
-        subprocess.run(
-                cmd,
-                shell=True,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-        )
+
+    if not _commit_exists(repo_dir, commit):
+        logger.warning("Fetching missing commit %s in cached repository %s.", commit, repo_dir)
+        _fetch_commit(repo_dir, commit)
+
+    _reset_repo_checkout(repo_dir, commit)
     return root_dir + "/" + repo_dir.name
 
 def identify_extension(language):
@@ -510,12 +579,42 @@ def print_text(
 def extract_patch(
     repo_dir: str
 ) -> str:
-    random_name = generate_random_string(8)
-    os.system(f"cd {repo_dir} && git diff HEAD > {DEFAULT_PATCHES_DIR}/{random_name}.diff")
-    
-    with open(f"{DEFAULT_PATCHES_DIR}/{random_name}.diff", "r") as f:
-        patch = f.read()
-    return patch
+    patch_chunks = []
+
+    tracked_diff = subprocess.run(
+        ["git", "diff", "HEAD"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tracked_diff.stdout:
+        patch_chunks.append(tracked_diff.stdout)
+
+    status_result = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    for line in status_result.stdout.splitlines():
+        if not line.startswith("?? "):
+            continue
+        relative_path = line[3:]
+        untracked_diff = subprocess.run(
+            ["git", "diff", "--no-index", "--", "/dev/null", relative_path],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if untracked_diff.stdout:
+            patch_chunks.append(untracked_diff.stdout)
+
+    return "".join(patch_chunks)
+
 
 def find_matching_abs_path(parent_folder, sub_path):
     # Walk through the parent folder to find matching sub-path

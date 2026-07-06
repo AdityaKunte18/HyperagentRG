@@ -11,15 +11,25 @@ class SWEBench(BaseTask):
         Github Issue: ```{issue}```"""
         
         self.logdir = logdir
-        self.dataset = load_dataset("princeton-nlp/SWE-bench_Verified")[split]
+        dataset_name = kwargs.get("dataset_name", "princeton-nlp/SWE-bench_Verified")
+        instance_id = kwargs.get("instance_id")
+        max_workers = kwargs.get("max_workers", 12)
+        force_rebuild = kwargs.get("force_rebuild", False)
+        self.dataset = load_dataset(dataset_name)[split]
+        if instance_id is not None:
+            self.dataset = self.dataset.filter(lambda x: x["instance_id"] == instance_id)
+            if len(self.dataset) == 0:
+                raise ValueError(
+                    f"Unable to find SWE-bench instance '{instance_id}' in {dataset_name}:{split}."
+                )
 
         client = docker.from_env()
 
         successful, failed = build_instance_images(
             client=client,
             dataset=self.dataset,
-            force_rebuild=False,
-            max_workers=12,
+            force_rebuild=force_rebuild,
+            max_workers=max_workers,
         )
 
         self.images = {specs.instance_id: specs.instance_image_key for specs in successful}
@@ -42,9 +52,9 @@ class SWEBench(BaseTask):
         repo_link = f"https://github.com/{repo}"
         return repo_link, commit, instance_id, self.images[instance_id]
 
-    def run(self, system, idx) -> Result:
+    def run(self, system, idx, run_id=None) -> Result:
         prompt = self.construct_prompt(idx)
-        system.query_codebase(prompt)
+        system.query_codebase(prompt, run_id=run_id)
         prediction_patch = extract_patch(system.repo_dir)
         return prediction_patch
     

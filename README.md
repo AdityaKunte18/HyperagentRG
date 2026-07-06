@@ -44,29 +44,177 @@ Notably, HyperAgent is designed to handle a codebase written in a wide range of 
     <br>
 <p>
 
-## Installation and Usage
-HyperAgent uses Zoekt for code search. Please install Zoekt before installing HyperAgent. Zoekt requires latest Go installation, please follow the instructions [here](https://www.linuxedo.com/2021/10/install-latest-golang-on-linux.html) to install Go.
+## Runtime Caching and Evaluation Changes
+
+This fork adds runtime caching and metrics instrumentation for local SWE-bench style
+experiments. The goal is to reduce repeated LLM and tool work during multi-agent
+repair runs and to make cached versus non-cached runs measurable.
+
+### Cache Types
+
+- Exact LLM request cache: reuses an identical sanitized LLM request for the same
+  backend, model, subagent role, subgoal, and final-answer state.
+- Stage reuse cache: reuses an LLM response when a subagent reaches an equivalent
+  execution stage. HyperAgent records strict, normalized, and relaxed stage-reuse
+  keys based on subagent role, normalized subgoal, tool/action signatures, and
+  grounded observation anchors.
+- Post-tool reply cache: reuses the LLM response immediately after an equivalent
+  tool observation and local context.
+- Tool cache: reuses read-only tool observations such as `open_file`,
+  `open_file_gen`, `code_search`, `find_file`, and symbol/reference lookups.
+- Normalized tool reuse: reuses equivalent read-only tool actions after normalizing
+  tool names and action signatures.
+- Executor exact repeat cache: optionally reuses exact repeated shell blocks from
+  the executor. This skips repeated tool execution, but it does not directly skip
+  vLLM requests.
+
+Only LLM-side cache hits, such as exact request cache, stage reuse, and post-tool
+reply cache, count as avoided vLLM requests. Tool cache hits reduce tool/runtime
+latency and can indirectly make later LLM stage reuse more likely.
+
+### Metrics Artifacts
+
+Runs now emit richer telemetry in each run directory:
+
+- `metrics.json`: wall time, LLM-only time, token counts, prefill/decode ratio,
+  cache hit counts, tool-stage metrics, GPU active seconds, and vLLM provenance.
+- `run_summary.json`: run status, timeout status, backend, model, and patch status.
+- `result.json`, `diff.patch`, `summary.txt`, and per-agent history files for
+  replay and debugging.
+
+Useful cache-related metrics include:
+
+- `cache.num_vllm_requests_executed`
+- `cache.num_vllm_requests_avoided`
+- `cache.num_stage_reuse_hits`
+- `cache.num_relaxed_stage_reuse_hits`
+- `cache.num_tool_cache_hits`
+- `cache.num_executor_repeat_hits`
+
+### Runtime Flags
+
+Caching and local backend behavior are controlled with environment variables:
 
 ```bash
-go get github.com/sourcegraph/zoekt/
+# Enable HyperAgent runtime caches.
+export HYPERAGENT_STAGE_CACHE_ENABLED=true
 
-# Install Zoekt Index
-go install github.com/sourcegraph/zoekt/cmd/zoekt-index
-# Install Zoekt Web Server
-go install github.com/sourcegraph/zoekt/cmd/zoekt-webserver
+# Optional: allow repeated executor shell blocks to reuse prior observations.
+export HYPERAGENT_EXECUTOR_REPEAT_CACHE_ENABLED=true
+
+# Local OpenAI-compatible backend, such as vLLM.
+export HYPERAGENT_LLM_MODEL=meta-llama/Meta-Llama-3-8B-Instruct
+export HYPERAGENT_LLM_BASE_URL=http://localhost:5200/v1
+export HYPERAGENT_LLM_API_KEY=EMPTY
+
+# Optional context controls for smaller local models.
+export HYPERAGENT_LLM_MAX_CONTEXT=3072
+export HYPERAGENT_LLM_RESERVED_OUTPUT_TOKENS=512
+export HYPERAGENT_LLM_CONTEXT_SAFETY_MARGIN=64
 ```
-We also need to install universal-ctags for semantic code search. Please follow the instructions [here](https://github.com/sourcegraph/sourcegraph/blob/main/doc/dev/how-to/zoekt_local_dev.md#install-ctags). Remember to set the environment variable of CTAGS `CTAGS_COMMAND=universal-ctags`. 
 
-After installing Zoekt and universal-ctags, we can install HyperAgent by running the following commands, notes that it's a must to create a new conda environment before installing HyperAgent named hyperagent, since the Executor uses jupyter kernel named hyperagent to execute the code:
+`vllm.env` is intentionally ignored by git and can be used for local server
+settings.
+
+## Installation and Usage
+HyperAgent has both Python dependencies and system-level search/runtime
+dependencies. Use Python 3.10 and keep the environment name `hyperagent` unless
+you also update the executor configuration, because the executor expects a
+Jupyter kernel with that name.
+
+### System Dependencies
+
+HyperAgent uses Zoekt for code search. Install Go first, then install Zoekt:
+
+```bash
+go install github.com/sourcegraph/zoekt/cmd/zoekt-index@latest
+go install github.com/sourcegraph/zoekt/cmd/zoekt-webserver@latest
+```
+
+Install universal-ctags for semantic code search. Follow the Sourcegraph
+instructions [here](https://github.com/sourcegraph/sourcegraph/blob/main/doc/dev/how-to/zoekt_local_dev.md#install-ctags),
+then set:
+
+```bash
+export CTAGS_COMMAND=universal-ctags
+```
+
+For SWE-bench evaluation, install Docker and make sure the current user can run
+Docker commands. For local vLLM experiments, use a CUDA-capable machine with a
+compatible NVIDIA driver. `pynvml` is used to sample GPU activity during runs.
+
+### Python Environment
+
+Create and activate a fresh Python 3.10 environment:
+
 ```bash
 conda create -n hyperagent python=3.10
-pip3 install -e .
+conda activate hyperagent
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -e .
+python -m ipykernel install --user --name hyperagent --display-name hyperagent
 ```
+
+The pinned `requirements.txt` includes the core agent stack, SWE-bench tooling,
+Docker integration, OpenAI-compatible clients, vLLM support, test dependencies,
+and telemetry dependencies such as `pynvml` and `python-dotenv`.
+
+### Backend Configuration
+
+Use one of the following backend modes:
+
+```bash
+# OpenAI-compatible hosted API.
+export OPENAI_API_KEY=your_key_here
+export OPENAI_MODEL=your_model_here
+
+# Optional override for OpenAI-compatible hosted endpoints.
+export OPENAI_BASE_URL=https://api.openai.com/v1
+```
+
+```bash
+# Local vLLM OpenAI-compatible server.
+export HYPERAGENT_LLM_MODEL=meta-llama/Meta-Llama-3-8B-Instruct
+export HYPERAGENT_LLM_BASE_URL=http://localhost:5200/v1
+export HYPERAGENT_LLM_API_KEY=EMPTY
+```
+
+To launch vLLM from an env file:
+
+```bash
+cp vllm.env.example vllm.env
+python scripts/start_vllm.py --env-file vllm.env
+```
+
+Adjust `vllm.env` for your model and machine. The template includes optional
+`VLLM_*` settings such as `VLLM_GPU_MEMORY_UTILIZATION`, `VLLM_MAX_MODEL_LEN`,
+`VLLM_DTYPE`, and `VLLM_EXTRA_ARGS`.
 
 ### Quick Test
 To test the hyperagent with general prompt, you can run the following command:
 ```bash
-python3 main.py --repo "your/path/to/repo" --commit "commit_hash" --language "python" --clone_dir "data/repos" --prompt "I want to create an FastAPI app to handle GET request from OpenAI API"
+OPENAI_API_KEY=your_key_here OPENAI_MODEL=your_openai_model_here \
+python3 main.py \
+  --repo "$HOME/Desktop/your-repo" \
+  --language "python" \
+  --clone_dir "$HOME/Desktop" \
+  --save_trajectories_path "$HOME/Desktop/hyperagent_runs" \
+  --prompt "I want to create a FastAPI app to handle GET requests from the OpenAI API"
+```
+
+For a local vLLM OpenAI-compatible server, start the server first and then point HyperAgent at it:
+```bash
+HYPERAGENT_LLM_MODEL=meta-llama/Meta-Llama-3-8B-Instruct \
+HYPERAGENT_LLM_BASE_URL=http://localhost:5200/v1 \
+HYPERAGENT_LLM_API_KEY=EMPTY \
+python3 main.py \
+  --provider vllm \
+  --repo "$HOME/Desktop/your-repo" \
+  --language "python" \
+  --clone_dir "$HOME/Desktop" \
+  --save_trajectories_path "$HOME/Desktop/hyperagent_runs" \
+  --prompt "I want to create a FastAPI app to handle GET requests from the OpenAI API"
 ```
 ### General usage
 ```python
@@ -135,6 +283,26 @@ To reproduce the results, please follow the instructions in the `scripts` folder
 python3 scripts/run_swe_bench.py --split "test"
 ```
 
+To run SWE-bench with a local vLLM backend instead of OpenAI:
+```bash
+HYPERAGENT_LLM_MODEL=meta-llama/Meta-Llama-3-8B-Instruct \
+HYPERAGENT_LLM_BASE_URL=http://localhost:5200/v1 \
+HYPERAGENT_LLM_API_KEY=EMPTY \
+python3 scripts/run_swe_bench.py \
+  --provider vllm \
+  --instance_id astropy__astropy-12907
+```
+
+If you prefer CLI overrides instead of environment variables:
+```bash
+python3 scripts/run_swe_bench.py \
+  --provider vllm \
+  --model meta-llama/Meta-Llama-3-8B-Instruct \
+  --base-url http://localhost:5200/v1 \
+  --api-key EMPTY \
+  --instance_id astropy__astropy-12907
+```
+
 ### Fault Localization
 ```bash
 python3 scripts/run_defects4j_fl.py
@@ -145,7 +313,27 @@ python3 scripts/run_defects4j_fl.py
 python3 scripts/run_defects4j_apr.py
 ```
 
-###
+## Repository Hygiene Before Pushing
+
+Before pushing this fork to a GitHub remote, review the working tree and avoid
+committing local secrets or bulky experiment artifacts:
+
+```bash
+git status --short
+git remote -v
+```
+
+Do not commit `.env`, API keys, local model caches, raw SWE-bench repositories,
+or large generated result directories unless they are intentionally part of the
+artifact. `vllm.env` is ignored; use `vllm.env.example` as the committed template.
+
+If you are pushing to a new fork or private repository, add a separate remote
+instead of overwriting the upstream `origin`:
+
+```bash
+git remote add fork git@github.com:<user-or-org>/<repo>.git
+git push -u fork main
+```
 
 # Citing HyperAgent
 

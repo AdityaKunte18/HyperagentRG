@@ -28,3 +28,5 @@ logs/*
 outputs/*
 .cache/*
 build/*
+.env
+vllm.env

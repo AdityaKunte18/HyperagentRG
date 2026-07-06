@@ -1,18 +1,71 @@
 import os.path as osp
+from pathlib import Path
 from pydantic import BaseModel, Field
 from langchain.tools import BaseTool
 import subprocess
 from typing import List, Optional, Callable
 from hyperagent.llm_multilspy import add_num_line
-from hyperagent.agents.llms import LocalLLM, AzureLLM
+from hyperagent.agents.llms import LocalLLM, AzureLLM, OpenAILLM
 import os
 from hyperagent.code_search import get_parser
 from hyperagent.utils import find_matching_file_path
 from codetext.utils import parse_code
 import re
 
-summarizer = LocalLLM({"model": "mistralai/Mixtral-8x7B-Instruct-v0.1", "system_prompt": "Describe this error message in plain text.", "max_tokens": 25000})
-reviewer = AzureLLM({"model": "gpt-4-turbo", "system_prompt": "You're a software engineer working on a project, given a hint of code replacement of original file, you need to generate a block of code that can be replaced into the original. Do not generate additional line if it's unecessary to the hint. Pay attention to line number and indentation", "max_tokens": 10000})
+_summarizer = None
+_reviewer = None
+
+
+def get_summarizer():
+    global _summarizer
+    if _summarizer is None:
+        config = {
+            "system_prompt": "Describe this error message in plain text.",
+            "max_tokens": 25000,
+        }
+        if os.environ.get("HYPERAGENT_LLM_MODEL"):
+            _summarizer = OpenAILLM(
+                {
+                    **config,
+                    "model": os.environ["HYPERAGENT_LLM_MODEL"],
+                    "base_url": os.environ.get("HYPERAGENT_LLM_BASE_URL"),
+                    "api_key": os.environ.get("HYPERAGENT_LLM_API_KEY", "EMPTY"),
+                }
+            )
+        elif os.environ.get("TOGETHER_API_KEY"):
+            _summarizer = LocalLLM(
+                {
+                    **config,
+                    "model": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+                }
+            )
+        elif os.environ.get("OPENAI_API_KEY"):
+            _summarizer = OpenAILLM(
+                {
+                    **config,
+                    "model": "gpt-4o-mini",
+                }
+            )
+        else:
+            raise RuntimeError(
+                "No summarizer backend is configured. Set HYPERAGENT_LLM_MODEL for a local "
+                "OpenAI-compatible server such as vLLM, TOGETHER_API_KEY for Together, or "
+                "OPENAI_API_KEY for OpenAI."
+            )
+    return _summarizer
+
+
+def get_reviewer():
+    global _reviewer
+    if _reviewer is None:
+        _reviewer = AzureLLM(
+            {
+                "model": "gpt-4-turbo",
+                "system_prompt": "You're a software engineer working on a project, given a hint of code replacement of original file, you need to generate a block of code that can be replaced into the original. Do not generate additional line if it's unecessary to the hint. Pay attention to line number and indentation",
+                "max_tokens": 10000,
+            }
+        )
+    return _reviewer
 
 class EditorArgs(BaseModel):
     relative_file_path: str = Field(..., description="The relative file path of the file that is need to be edited")
@@ -52,37 +105,55 @@ class EditorTool(BaseTool):
 
         abs_path = os.path.join(self.path, relative_file_path)
 
-        if not os.path.exists(abs_path):
-            abs_path = find_matching_file_path(self.path, relative_file_path)
-            if abs_path is None:
-                return "File not found, please check the path again"
+        if os.path.exists(abs_path):
+            target_path = abs_path
         else:
-            # create new file
-            with open(abs_path, 'w') as file:
-                file.write("")
-        
-        with open(abs_path, 'r') as file:
-            lines = file.readlines()
+            target_path = find_matching_file_path(self.path, relative_file_path)
+            if target_path is None:
+                target_path = abs_path
+                os.makedirs(os.path.dirname(target_path) or self.path, exist_ok=True)
+
+        if os.path.exists(target_path):
+            with open(target_path, 'r', encoding='utf-8') as file:
+                lines = file.readlines()
+        else:
+            lines = []
             
-        if end_line is  None or end_line is None:
+        if start_line is None or end_line is None:
             return "Please specify either start and end line"
-        
-        if start_line < 1 or start_line > end_line:
-            return f"Invalid start and end line (start line must be >0 and end line  < {len(lines)}), please check the line number again"
+
+        if len(lines) == 0 and start_line == 1 and end_line == 1:
+            end_line = 0
+
+        is_insertion = start_line == end_line + 1
+        invalid_range = (
+            start_line < 1
+            or end_line < 0
+            or start_line > len(lines) + 1
+            or end_line > len(lines)
+            or (start_line > end_line and not is_insertion)
+        )
+        if invalid_range:
+            return (
+                "Invalid start and end line "
+                f"(start line must be in [1, {len(lines) + 1}] and end line must be in [0, {len(lines)}]), "
+                "please check the line number again"
+            )
         
         if patch is None:
             return "Please specify the alterative code to replace the original code"
-        
+
+        patch_text = patch if patch.endswith("\n") else patch + "\n"
     
         # extracted_element = code_extract(lines, start_line, end_line)
         
         
         start_index = start_line - 1
         end_index = end_line
-        updated_lines = lines[:start_index] + [patch+ "\n"] + lines[end_index:]
+        updated_lines = lines[:start_index] + [patch_text] + lines[end_index:]
         
         
-        initial_patch_lines_region = lines[max(0, start_index-10):start_index] + [patch + "\n"] + lines[end_index: min((end_index+10), len(lines))]
+        initial_patch_lines_region = lines[max(0, start_index-10):start_index] + [patch_text] + lines[end_index: min((end_index+10), len(lines))]
         initial_patch_block = "\n".join(initial_patch_lines_region)
         initial_patch_block = add_num_line(initial_patch_block, max(1, start_index-10)+1)
         
@@ -90,7 +161,9 @@ class EditorTool(BaseTool):
         original_block = "\n".join(original_lines_region)
         original_block = add_num_line(original_block, max(0, start_index-10)+1)
         
-        patch_file_path = str(abs_path).split('.')[0] + '_patched.' + str(abs_path).split('.')[1]
+        target_file = Path(target_path)
+        patch_suffix = target_file.suffix or (".py" if self.language == "python" else "")
+        patch_file_path = str(target_file.with_name(f"{target_file.stem}_patched{patch_suffix}"))
         
         # review_command = f"Context of Editing: {context}\nStart and End line of Original Target Block: {start_line}:{end_line}. Your should only edit inside this range of lines.\nFile Name: {patch_file_path}\nOriginal Target Block with Surrounding Lines:\n```python\n{original_block}\n```\n\nProposed Block:\n```python\n{initial_patch_block}\n```\n\nThink step by step, understanding the original block of code and intention of Proposed Hint Patch generate a python block that is syntactically correct, identation is correct to both harmonize the original code and satisfy the intention of the proposed hint patch. Think about indetation, intent then generate a block in ```python ``` format without line numbers inside block but with identation. Your Thought:"
         # reviewer_output = reviewer(review_command)
@@ -142,13 +215,13 @@ class EditorTool(BaseTool):
             raise ValueError("Unsupported language")
             
         if exit_code == 0:
-            with open(abs_path, 'w') as file:
+            with open(target_path, 'w', encoding='utf-8') as file:
                 file.writelines(updated_lines)
             os.remove(patch_file_path)
             return f"Successfully edited the file {relative_file_path} from line {start_line} to {end_line}"
         else:
             os.remove(patch_file_path)
-            return f"Error executing command. Error message: {summarizer(stdout_output + stderr_output)}. Please read this error message carefully, reopen the file using open_file tool then try to fix the generated code."
+            return f"Error executing command. Error message: {get_summarizer()(stdout_output + stderr_output)}. Please read this error message carefully, reopen the file using open_file tool then try to fix the generated code."
 
 class OpenFileToolForGeneratorArgs(BaseModel):
     relative_file_path: str = Field(..., description="The relative path of the file we want to open")
